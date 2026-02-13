@@ -181,6 +181,11 @@ pub fn sync_tray(cx: &mut App, item: TrayItem) -> anyhow::Result<()> {
     tray_linux::sync_tray(cx, item)
 }
 
+#[cfg(target_os = "linux")]
+pub fn pump_events(cx: &mut App) {
+    tray_linux::pump_events(cx)
+}
+
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn sync_tray(_cx: &mut App, _item: TrayItem) -> anyhow::Result<()> {
     Ok(())

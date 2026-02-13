@@ -38,4 +38,4 @@ windows-sys = { version = "0", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = "0"
+ksni = { version = "0", features = ["blocking"] }

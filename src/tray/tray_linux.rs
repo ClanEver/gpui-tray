@@ -1,31 +1,28 @@
 use crate::tray::{TrayEvent, TrayItem, TrayMenuItem, TrayToggleType};
 use anyhow::Result;
-use gpui::{AsyncApp, MouseButton, Point};
+use gpui::MouseButton;
+use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
-use ksni::{Handle, Icon, MenuItem as KsniMenuItem, Status, ToolTip, Tray, TrayService};
-use std::sync::OnceLock;
+use ksni::{Icon, MenuItem as KsniMenuItem, Status, ToolTip, Tray};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static TRAY_HANDLE: OnceLock<Handle<LinuxTray>> = OnceLock::new();
+static EVENT_QUEUE: OnceLock<Arc<Mutex<VecDeque<TrayEvent>>>> = OnceLock::new();
+static CALLBACK: OnceLock<
+    Arc<Mutex<Option<Box<dyn FnMut(TrayEvent, &mut gpui::App) + Send + 'static>>>>,
+> = OnceLock::new();
 
 #[derive(Clone)]
-struct Handler {
-    async_app: AsyncApp,
-    callback: std::sync::Arc<
-        std::sync::Mutex<Option<Box<dyn FnMut(TrayEvent, &mut gpui::App) + Send + 'static>>>,
-    >,
-}
+struct Handler;
 
 impl Handler {
     fn dispatch(&self, event: TrayEvent) {
-        let async_app = self.async_app.clone();
-        let callback = self.callback.clone();
-        async_app.update(|cx| {
-            cx.defer(move |cx| {
-                if let Ok(mut slot) = callback.lock() {
-                    if let Some(cb) = slot.as_mut() {
-                        cb(event, cx);
-                    }
-                }
-            });
-        });
+        if let Some(queue) = EVENT_QUEUE.get() {
+            if let Ok(mut q) = queue.lock() {
+                q.push_back(event);
+            }
+        }
     }
 }
 
@@ -42,9 +39,11 @@ struct LinuxTray {
 
 impl LinuxTray {
     fn from_item(handler: Handler, mut item: TrayItem) -> Self {
-        let icon_pixmap = icon_pixmap_from_item(&item).unwrap_or_default();
+        let icon_pixmap: Vec<Icon> = icon_pixmap_from_item(&item)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
-        // Callback is stored in the handler; item.event is consumed by set_up/sync.
         item.event = None;
 
         Self {
@@ -60,7 +59,10 @@ impl LinuxTray {
     }
 
     fn update_from_item(&mut self, mut item: TrayItem) {
-        let icon_pixmap = icon_pixmap_from_item(&item).unwrap_or_default();
+        let icon_pixmap: Vec<Icon> = icon_pixmap_from_item(&item)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
         self.visible = item.visible;
         self.title = item.title;
@@ -69,13 +71,6 @@ impl LinuxTray {
         self.icon_name = String::new();
         self.icon_pixmap = icon_pixmap;
         self.menu = item.submenus;
-
-        // If a new callback is provided, replace it.
-        if let Some(cb) = item.event.take() {
-            if let Ok(mut slot) = self.handler.callback.lock() {
-                *slot = Some(cb);
-            }
-        }
     }
 
     fn build_menu_items(&self, items: &[TrayMenuItem]) -> Vec<KsniMenuItem<LinuxTray>> {
@@ -97,7 +92,7 @@ impl LinuxTray {
                                 vec![KsniMenuItem::from(CheckmarkItem {
                                     label: label.clone(),
                                     checked: *checked,
-                                    activate: Box::new(move |this| {
+                                    activate: Box::new(move |this: &mut LinuxTray| {
                                         this.handler
                                             .dispatch(TrayEvent::MenuClick { id: id.clone() })
                                     }),
@@ -106,7 +101,7 @@ impl LinuxTray {
                             }
                             None => vec![KsniMenuItem::from(StandardItem {
                                 label: label.clone(),
-                                activate: Box::new(move |this| {
+                                activate: Box::new(move |this: &mut LinuxTray| {
                                     this.handler
                                         .dispatch(TrayEvent::MenuClick { id: id.clone() })
                                 }),
@@ -163,29 +158,26 @@ impl Tray for LinuxTray {
     fn activate(&mut self, x: i32, y: i32) {
         self.handler.dispatch(TrayEvent::TrayClick {
             button: MouseButton::Left,
-            position: Point { x, y },
+            position: gpui::Point { x, y },
         });
     }
 
     fn secondary_activate(&mut self, x: i32, y: i32) {
         self.handler.dispatch(TrayEvent::TrayClick {
             button: MouseButton::Middle,
-            position: Point { x, y },
+            position: gpui::Point { x, y },
         });
     }
 
-    fn scroll(&mut self, delta: i32, dir: &str) {
-        let dir = dir.to_ascii_lowercase();
-        let scroll_detal = if dir.contains("horizontal") {
-            Point { x: delta, y: 0 }
-        } else {
-            Point { x: 0, y: delta }
+    fn scroll(&mut self, delta: i32, orientation: ksni::Orientation) {
+        let scroll_detal = match orientation {
+            ksni::Orientation::Horizontal => gpui::Point { x: delta, y: 0 },
+            ksni::Orientation::Vertical => gpui::Point { x: 0, y: delta },
         };
         self.handler.dispatch(TrayEvent::Scroll { scroll_detal });
     }
 
     fn id(&self) -> String {
-        // Avoids odd behavior on some trays.
         "gpui-tray".to_string()
     }
 
@@ -222,28 +214,68 @@ impl Tray for LinuxTray {
     }
 }
 
-static TRAY_HANDLE: OnceLock<Handle<LinuxTray>> = OnceLock::new();
-
-pub fn set_up_tray(_cx: &mut gpui::App, async_app: AsyncApp, mut item: TrayItem) -> Result<()> {
+pub fn set_up_tray(
+    cx: &mut gpui::App,
+    async_app: gpui::AsyncApp,
+    mut item: TrayItem,
+) -> Result<()> {
     if TRAY_HANDLE.get().is_some() {
         anyhow::bail!("tray already initialized");
     }
 
-    let callback = std::sync::Arc::new(std::sync::Mutex::new(item.event.take()));
-    let handler = Handler {
-        async_app,
-        callback,
-    };
+    let queue: Arc<Mutex<VecDeque<TrayEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    EVENT_QUEUE
+        .set(queue.clone())
+        .map_err(|_| anyhow::anyhow!("tray event queue already initialized"))?;
+
+    let callback = item.event.take();
+    CALLBACK
+        .set(Arc::new(Mutex::new(callback)))
+        .map_err(|_| anyhow::anyhow!("tray callback already initialized"))?;
+
+    let handler = Handler;
     let tray = LinuxTray::from_item(handler, item);
 
-    let service = TrayService::new(tray);
-    let handle = service.handle();
+    let handle = tray.spawn()?;
     TRAY_HANDLE
         .set(handle)
         .map_err(|_| anyhow::anyhow!("tray storage already initialized"))?;
 
-    service.spawn();
+    // Register a deferred callback to pump events on Linux
+    // This will be called on each event loop iteration
+    let queue_clone = queue;
+    let callback_clone = CALLBACK.get().unwrap().clone();
+    cx.defer(move |cx| {
+        if let Ok(mut q) = queue_clone.lock() {
+            if let Ok(mut cb) = callback_clone.lock() {
+                while let Some(event) = q.pop_front() {
+                    if let Some(ref mut callback) = *cb {
+                        callback(event, cx);
+                    }
+                }
+            }
+        }
+    });
+
     Ok(())
+}
+
+/// Pump tray events from the internal queue and dispatch them via the callback.
+/// This should be called periodically from the main application loop on Linux.
+pub fn pump_events(cx: &mut gpui::App) {
+    if let Some(queue) = EVENT_QUEUE.get() {
+        if let Ok(mut q) = queue.lock() {
+            if let Some(callback) = CALLBACK.get() {
+                if let Ok(mut cb) = callback.lock() {
+                    while let Some(event) = q.pop_front() {
+                        if let Some(ref mut callback) = *cb {
+                            callback(event, cx);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn sync_tray(_cx: &mut gpui::App, item: TrayItem) -> Result<()> {
